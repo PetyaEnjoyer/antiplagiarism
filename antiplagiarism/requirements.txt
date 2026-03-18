@@ -1,0 +1,8 @@
+python-docx
+sentence-transformers
+transformers
+qdrant-client
+urllib3
+numpy
+langchain-text-splitters
+torch
