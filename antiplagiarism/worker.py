@@ -5,6 +5,8 @@ import uuid
 import warnings
 import math
 import zlib
+import base64
+import io
 from typing import Dict
 import urllib3
 import numpy as np
@@ -25,7 +27,13 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 class AntiPlagiarismWorker:
-    def __init__(self, qdrant_host: str = "localhost", qdrant_port: int = 6333, sqlite_db_path: str = "showcase.db"):
+    def __init__(
+            self,
+            qdrant_host: str = "localhost",
+            qdrant_port: int = 6333,
+            sqlite_db_path: str = "showcase.db",
+            collection_name: str = "university_docs",
+    ):
         self.sqlite_db_path = sqlite_db_path
         self.device = "cpu"
         torch.set_num_threads(1)
@@ -39,7 +47,39 @@ class AntiPlagiarismWorker:
         self.ai_model.eval()
 
         self.qdrant = QdrantClient(url=f"http://{qdrant_host}:{qdrant_port}", prefer_grpc=False, timeout=30.0)
-        self.collection_name = "university_docs"
+        self.collection_name = collection_name
+
+    def extract_real_text(self, text_input: str) -> str:
+        if not isinstance(text_input, str) or not text_input.startswith("FILE_BASE64|"):
+            return text_input
+
+        try:
+            parts = text_input.split("|", 2)
+            if len(parts) != 3:
+                return text_input
+
+            _, ext, b64_data = parts
+
+            file_bytes = base64.b64decode(b64_data)
+            file_stream = io.BytesIO(file_bytes)
+
+            if ext.lower() == 'pdf':
+                from pypdf import PdfReader
+                reader = PdfReader(file_stream)
+                extracted = "\n".join([page.extract_text() or "" for page in reader.pages])
+                return extracted.strip()
+
+            elif ext.lower() in ['docx', 'doc']:
+                import docx
+                doc = docx.Document(file_stream)
+                extracted = "\n".join([p.text for p in doc.paragraphs])
+                return extracted.strip()
+
+        except Exception as e:
+            print(f"Error parsing base64 file in worker: {e}")
+            return "Ошибка парсинга документа"
+
+        return text_input
 
     def _analyze_ai_chunk(self, text: str) -> float:
         token_ids = self.ai_tokenizer.encode(text, return_tensors='pt', max_length=1024, truncation=True).to(
@@ -56,33 +96,36 @@ class AntiPlagiarismWorker:
         total_words = len(ranks)
         if total_words == 0: return 0.0
 
-        # P vec
         p_ratio = np.sum(ranks <= 50) / total_words
         p_score = 1.0 / (1.0 + math.exp(-20.0 * (p_ratio - 0.85)))
 
-        # M vec
         m_ratio = np.sum(ranks > 1000) / total_words
         m_score = 1.0 / (1.0 + math.exp(300.0 * (m_ratio - 0.01)))
 
-        # C vec
         text_bytes = text.encode('utf-8')
-        c_ratio = len(zlib.compress(text_bytes))/len(text_bytes)
-        c_score = 1.0/(1.0+math.exp(15.0 *(c_ratio-0.45)))*min(1.0,len(text_bytes)/1000.0)
+        c_ratio = len(zlib.compress(text_bytes)) / len(text_bytes)
+        c_score = 1.0 / (1.0 + math.exp(15.0 * (c_ratio - 0.45))) * min(1.0, len(text_bytes) / 1000.0)
 
         return math.sqrt(0.60 * p_score + 0.30 * m_score + 0.10 * c_score * 100) / 100
 
-    def process_text(self, text: str, filename: str) -> Dict:
-        chunks = self.text_splitter.split_text(text)
-        if not chunks:
-            return {"plagiarism_percent": 0.0, "ai_percent": 0.0}
+    def process_text(self, text: str, filename: str, verbose: bool = True) -> Dict:
+        # 1. Извлекаем реальный текст (распаковываем файл)
+        actual_text = self.extract_real_text(text)
 
-        print(f"      Analysis {filename[:20]}... (batches: {len(chunks)})")
+        chunks = self.text_splitter.split_text(actual_text)
+        if not chunks:
+            return {"plagiarism_percent": 0.0, "ai_percent": 0.0, "parsed_text": actual_text}
+
+        if verbose:
+            print(f" Analysis {filename[:20]}... (batches: {len(chunks)})")
 
         ai_scores = []
         for chunk in chunks:
             if len(chunk.strip()) > 100:
                 ai_scores.append(self._analyze_ai_chunk(chunk))
+
         ai_percent = round((sum(ai_scores) / len(ai_scores)) * 100, 2) if ai_scores else 0.0
+
         vectors = self.encoder.encode(chunks, batch_size=16, show_progress_bar=False).tolist()
         requests = [QueryRequest(query=vec, limit=1, score_threshold=0.92) for vec in vectors]
         batch_search_results = self.qdrant.query_batch_points(collection_name=self.collection_name, requests=requests)
@@ -102,7 +145,11 @@ class AntiPlagiarismWorker:
 
         plagiarism_percent = round((plagiarized_chunks / len(chunks)) * 100, 2)
 
-        return {"plagiarism_percent": plagiarism_percent, "ai_percent": ai_percent}
+        return {
+            "plagiarism_percent": plagiarism_percent,
+            "ai_percent": ai_percent,
+            "parsed_text": actual_text
+        }
 
     def _fetch_next_task(self):
         for _ in range(5):
@@ -130,9 +177,14 @@ class AntiPlagiarismWorker:
         for _ in range(5):
             try:
                 with sqlite3.connect(self.sqlite_db_path, timeout=15.0) as conn:
-                    conn.execute(
-                        "UPDATE tasks SET status = 'DONE', plagiarism_percent = ?, ai_percent = ? WHERE id = ?",
-                        (result["plagiarism_percent"], result["ai_percent"], task_id))
+                    if "parsed_text" in result:
+                        conn.execute(
+                            "UPDATE tasks SET status = 'DONE', plagiarism_percent = ?, ai_percent = ?, content = ? WHERE id = ?",
+                            (result["plagiarism_percent"], result["ai_percent"], result["parsed_text"], task_id))
+                    else:
+                        conn.execute(
+                            "UPDATE tasks SET status = 'DONE', plagiarism_percent = ?, ai_percent = ? WHERE id = ?",
+                            (result["plagiarism_percent"], result["ai_percent"], task_id))
                     conn.commit()
                     break
             except sqlite3.OperationalError as e:
